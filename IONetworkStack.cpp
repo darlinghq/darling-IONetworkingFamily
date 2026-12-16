@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1998-2011 Apple Inc. All rights reserved.
+ * Copyright (c) 1998-2021 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  * 
@@ -772,6 +772,13 @@ IOReturn IONetworkStack::attachNetworkInterfaceToBSD( IONetworkInterface * netif
     IOReturn    result;
 
     assert( netif );
+
+    // Add the kIOBSDNameKey property before attaching so that the interface
+    // is discoverable in the IORegistry using IOBSDNameMatching() at the same
+    // time that it is available via getifaddrs().
+    snprintf(ifname, sizeof(ifname), "%s%u",
+	     netif->getNamePrefix(), netif->getUnitNumber());
+    netif->setProperty(kIOBSDNameKey, ifname);
     if ((result = netif->attachToDataLinkLayer(0, 0)) == kIOReturnSuccess)
     {
         // Hack to sync up the interface flags. The UP flag may already
@@ -782,13 +789,6 @@ IOReturn IONetworkStack::attachNetworkInterfaceToBSD( IONetworkInterface * netif
         // Interface is now attached to BSD.
         netif->setInterfaceState( kIONetworkInterfaceRegisteredState );
 
-        // Add a kIOBSDNameKey property to the interface AFTER the interface
-        // has attached to BSD. The order is very important to avoid rooting
-        // from an interface which is not yet known by BSD.
-
-        snprintf(ifname, sizeof(ifname), "%s%u",
-            netif->getNamePrefix(), netif->getUnitNumber());
-        netif->setProperty(kIOBSDNameKey, ifname);
         attachOK = true;
     }
 
@@ -821,8 +821,14 @@ IOReturn IONetworkStack::attachNetworkInterfaceToBSD( IONetworkInterface * netif
 
         if (pingMatching && !netif->isInactive())
         {
+            UNLOCK();
+
             // Re-register interface after setting kIOBSDNameKey.
             netif->registerService();
+        }
+        else
+        {
+            UNLOCK();
         }
     }
     else
@@ -830,9 +836,8 @@ IOReturn IONetworkStack::attachNetworkInterfaceToBSD( IONetworkInterface * netif
         // BSD attach failed, drop from list of attached interfaces
         removeNetworkInterface(netif);
         NIF_SET(netif, kInterfaceStateAbandoned);
+        UNLOCK();
     }
-
-    UNLOCK();
 
     if (!attachOK)
     {
@@ -927,6 +932,8 @@ SInt32 IONetworkStack::orderNetworkInterfaces(
     return (netif2->getUnitNumber() - netif1->getUnitNumber());
 }
 
+#define kIONetworkStackUserClientEntitlement "com.apple.networking.ionetworkstack.user-client"
+
 //------------------------------------------------------------------------------
 
 IOReturn IONetworkStack::setProperties( OSObject * properties )
@@ -938,11 +945,35 @@ IOReturn IONetworkStack::setProperties( OSObject * properties )
     OSNumber *              unit;
     OSData *                data;
     uint32_t                cmdType;
+    OSObject *              entitlement;
+    task_t                  currentTask;
     IOReturn                error = kIOReturnBadArgument;
 
     do {
+
         if (!dict)
             break;
+
+        //
+        // Make sure that there's accepted Entitlement for a user app to set IONetworkStack properties.
+        //
+        currentTask = current_task();
+        if (currentTask != kernel_task) {
+
+            error = kIOReturnNotPrivileged;
+            entitlement = IOUserClient::copyClientEntitlement(currentTask, kIONetworkStackUserClientEntitlement);
+            if (entitlement == nullptr) {
+                DLOG("IONetworkStack::setProperties - No Entitlement %p\n", this);
+                break;
+            }
+
+            if (entitlement != kOSBooleanTrue) {
+                DLOG("IONetworkStack::setProperties - Entitlement false %p\n", this);
+                entitlement->release();
+                break;
+            }
+            entitlement->release();
+        }
 
         // [optional] Type of interface naming operation
         // IORegisterNetworkInterface() does not set this for netboot case.
@@ -1062,6 +1093,9 @@ bool IONetworkStackUserClient::initWithTask(	task_t			owningTask,
                                                 UInt32			type,
                                                 OSDictionary *	properties )
 {
+    OSObject *entitlement;
+    bool ret;
+
 	if (!super::initWithTask(owningTask, securityID, type, properties))
 		return false;
 
@@ -1069,7 +1103,18 @@ bool IONetworkStackUserClient::initWithTask(	task_t			owningTask,
 		securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
 		return false;
 
-    return true;
+    entitlement = copyClientEntitlement(owningTask, kIONetworkStackUserClientEntitlement);
+    if (entitlement == nullptr) {
+        DLOG("IONetworkStack::initWithTask - No Entitlement %p\n", this);
+        return false;
+    }
+
+    ret = (entitlement == kOSBooleanTrue);
+    entitlement->release();
+
+    DLOG("IONetworkStack::initWithTask %p = 0x%08x\n", this, ret);
+
+    return ret;
 }
 
 bool IONetworkStackUserClient::start( IOService * provider )

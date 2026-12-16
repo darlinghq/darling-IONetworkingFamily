@@ -99,8 +99,10 @@ enum {
 #define _supportedWakeFilters   _reserved->supportedWakeFilters
 #define _disabledWakeFilters    _reserved->disabledWakeFilters
 #define _wompEnabledAssertionID _reserved->wompEnabledAssertionID
+#define _linkActiveCount        _reserved->linkActiveCount
 
 #define kWOMPFeatureKey         "WakeOnMagicPacket"
+#define kIOLinkActiveCount      "IOLinkActiveCount"
 
 UInt32
 IOEthernetInterface::getFilters(
@@ -162,11 +164,10 @@ bool IOEthernetInterface::init(IONetworkController * controller)
 {
     OSObject *  obj;
 
-    _reserved = IONew( ExpansionData, 1 );
+    _reserved = IOMallocType(ExpansionData);
 	if( _reserved == 0 )
 		return false;
-	memset(_reserved, 0, sizeof(ExpansionData));
-	
+
     if ( super::init(controller) == false )
     	return false;
 
@@ -245,6 +246,14 @@ bool IOEthernetInterface::init(IONetworkController * controller)
     setProperty( kIORequiredPacketFilters, _requiredFilters );
     setProperty( kIOActivePacketFilters,   _activeFilters );
 
+    // Publish debug counters to property table
+
+    _linkActiveCount = OSNumber::withNumber((UInt64) 0, 64);
+    if (_linkActiveCount == 0) {
+        return false;
+    }
+    setProperty( kIOLinkActiveCount, _linkActiveCount );
+
     return true;
 }
 
@@ -283,6 +292,8 @@ bool IOEthernetInterface::initIfnetParams(struct ifnet_init_params *params)
 
 void IOEthernetInterface::free()
 {
+    DLOG("IOEthernetInterface::free\n");
+
     if ( _requiredFilters )
     {
         _requiredFilters->release();
@@ -320,8 +331,9 @@ void IOEthernetInterface::free()
             _disabledWakeFilters->release();
             _disabledWakeFilters = 0;
         }
-		IODelete( _reserved, ExpansionData, 1 );
-        _reserved = 0;
+
+        OSSafeReleaseNULL(_linkActiveCount);
+		IOFreeType(_reserved, ExpansionData);
     }
 	
     super::free();
@@ -470,7 +482,7 @@ SInt32 IOEthernetInterface::performCommand( IONetworkController * ctr,
 		case SIOCSIFDEVMTU:
 		case SIOCGIFDEVMTU:
         case SIOCSIFLLADDR:
-		case SIOCSIFCAP:
+        case SIOCSIFCAP:
             ret = (int) ctr->executeCommand(
                              this,            /* client */
                              (IONetworkController::Action)
@@ -480,8 +492,16 @@ SInt32 IOEthernetInterface::performCommand( IONetworkController * ctr,
                              (void *) cmd,    /* param1 */
                              arg0,            /* param2 */
                              arg1 );          /* param3 */
+            //
+            // AVB is Ethernet only, treating other offloads as Network level
+            // available.
+            //
+            if (cmd == SIOCSIFCAP) {
+                ret = super::performCommand(ctr, cmd, arg0, arg1);
+            }
             break;
 
+        case SIOCGIFCAP:
         default:
             // Unknown command, let our superclass deal with it.
             ret = super::performCommand(ctr, cmd, arg0, arg1);
@@ -913,10 +933,10 @@ int IOEthernetInterface::syncSIOCSIFCAP( IONetworkController * ctr,
 		}
 		else
 		{
-			result = 0;
+            result = 0;
 		}
 	}
-	
+
 	return result;
 }
 
@@ -1399,6 +1419,7 @@ bool IOEthernetInterface::inputEvent( UInt32 type, void * data )
                 if (type == kIONetworkEventTypeLinkUp)
                 {
                     ifnet_set_link_quality(ifp, IFNET_LQM_THRESH_GOOD);
+                    _linkActiveCount->addValue(1);
                 }
                 else
                 {

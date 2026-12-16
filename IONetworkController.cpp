@@ -63,8 +63,8 @@ OSMetaClassDefineReservedUsed( IONetworkController,  2); // outputStart
 OSMetaClassDefineReservedUsed( IONetworkController,  3); // setInputPacketPollingEnable
 OSMetaClassDefineReservedUsed( IONetworkController,  4); // pollInputPackets
 OSMetaClassDefineReservedUsed( IONetworkController,  5); // networkInterfaceNotification
-OSMetaClassDefineReservedUnused( IONetworkController,  6);
-OSMetaClassDefineReservedUnused( IONetworkController,  7);
+OSMetaClassDefineReservedUsed( IONetworkController,  6); // allocatePacketNoWait
+OSMetaClassDefineReservedUsed( IONetworkController,  7); // setHardwareAssists
 OSMetaClassDefineReservedUnused( IONetworkController,  8);
 OSMetaClassDefineReservedUnused( IONetworkController,  9);
 OSMetaClassDefineReservedUnused( IONetworkController, 10);
@@ -421,6 +421,8 @@ bool IONetworkController::start(IOService * provider)
 
 void IONetworkController::stop(IOService * provider)
 {
+    DLOG("IONetworkController::%s(%p)\n", __FUNCTION__, provider);
+
     // Called by a policy-maker to resign its responsibilities as the
     // policy-maker.
 
@@ -659,6 +661,7 @@ bool IONetworkController::handleOpen(IOService *  client,
 
 void IONetworkController::handleClose(IOService * client, IOOptionBits options)
 {
+    DLOG("IONetworkController::%s(%p)\n", __FUNCTION__, client);
     _clientSet->removeObject(client);
 }
 
@@ -671,10 +674,14 @@ void IONetworkController::handleClose(IOService * client, IOOptionBits options)
 
 bool IONetworkController::handleIsOpen(const IOService * client) const
 {
+    bool ret;
+
     if (client)
-        return _clientSet->containsObject(client);
+        ret = _clientSet->containsObject(client);
     else
-        return (_clientSet->getCount() > 0);
+        ret = (_clientSet->getCount() > 0);
+
+    return ret;
 }
 
 //---------------------------------------------------------------------------
@@ -683,6 +690,8 @@ bool IONetworkController::handleIsOpen(const IOService * client) const
 
 void IONetworkController::free()
 {
+    DLOG("IONetworkController::%s()\n", __FUNCTION__);
+
     // We should have no clients at this point. If we do,
     // then something is very wrong! It means that a client
     // has an open on us, and yet we are being freed.
@@ -1069,6 +1078,11 @@ static mbuf_t getPacket( UInt32 size,
 mbuf_t IONetworkController::allocatePacket( UInt32 size )
 {
     return getPacket( size, MBUF_WAITOK, _alignStart, _alignLength );
+}
+
+mbuf_t IONetworkController::allocatePacketNoWait( UInt32 size )
+{
+    return getPacket( size, MBUF_DONTWAIT, _alignStart, _alignLength );
 }
 
 //---------------------------------------------------------------------------
@@ -2425,4 +2439,16 @@ void IONetworkController::removeAuxiliaryDataFromPacket(
     mbuf_t      packet )
 {
     mbuf_del_drvaux(packet);
+}
+
+IOReturn IONetworkController::setHardwareAssists( UInt32 hardwareAssists, UInt32 hardwareAssistMask )
+{
+    IOReturn status;
+
+    DLOG("==> %p(0x%08x, 0x%08x)", this, hardwareAssists, hardwareAssistMask);
+
+    status = kIOReturnUnsupported;
+
+    DLOG("<== %p(0x%08x, 0x%08x) = 0x%08x", this, hardwareAssists, hardwareAssistMask, status);
+    return status;
 }

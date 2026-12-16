@@ -191,15 +191,11 @@ bool IONetworkInterface::init( IONetworkController * controller )
     _driver = controller;
     _driver->retain();
 
-    // Allocate memory for the ExpansionData structure.
+    // Allocate & Zero memory for the ExpansionData structure.
 
-    _reserved = IONew( ExpansionData, 1 );
+    _reserved = IOMallocType(ExpansionData);
     if ( _reserved == 0 )
         goto fail;
-
-    // Initialize the fields in the ExpansionData structure.
-
-    bzero(_reserved, sizeof(ExpansionData));
 
     _inputEventThreadCall = thread_call_allocate( handleNetworkInputEvent, this );
     if ( !_inputEventThreadCall )
@@ -216,8 +212,7 @@ bool IONetworkInterface::init( IONetworkController * controller )
     _controller = controller;
     _rxPollModel = IFNET_MODEL_INPUT_POLL_OFF;
 
-    _inputPushQueue = IONew(IOMbufQueue, 1);
-    bzero(_inputPushQueue, sizeof(*_inputPushQueue));
+    _inputPushQueue = IOMallocType(IOMbufQueue);
 
     // Set initial queue state before attaching to network stack.
     _txThreadState = kTxThreadStateInit | kTxThreadStateHalted;
@@ -344,8 +339,7 @@ void IONetworkInterface::free( void )
     if ( _inputPushQueue )
     {
 		clearInputQueue();
-        IODelete(_inputPushQueue, IOMbufQueue, 1);
-        _inputPushQueue = 0;
+        IOFreeType(_inputPushQueue, IOMbufQueue);
     }
 
     if ( _privateLock )
@@ -378,15 +372,13 @@ void IONetworkInterface::free( void )
         }
 
         if (_remote_NMI_pattern) {
-            IOFree(_remote_NMI_pattern, _remote_NMI_len);
+            IOFreeData(_remote_NMI_pattern, sizeof(char) * (_remote_NMI_len + 1));
         }
 
         if (_txWorkLoop)
             _txWorkLoop->release();
 
-        memset(_reserved, 0, sizeof(ExpansionData));
-        IODelete(_reserved, ExpansionData, 1);
-        _reserved = 0;
+        IOFreeType(_reserved, ExpansionData);
     }
 
     super::free();
@@ -502,6 +494,9 @@ static UInt32 getIfnetHardwareAssistValue(
 
     if (driverFeatures & kIONetworkFeatureSWTimeStamp)
         hwassist |= IFNET_SW_TIMESTAMP;
+
+    if (driverFeatures & kIONetworkFeatureLRO)
+        hwassist |= IFNET_LRO;
 
     return hwassist;
 }
@@ -655,6 +650,8 @@ bool IONetworkInterface::handleOpen( IOService *  client,
 
 void IONetworkInterface::handleClose( IOService * client, IOOptionBits options )
 {
+    DLOG("IONetworkInterface::%s(%p)\n", __FUNCTION__, client);
+
     if ( _clientSet->containsObject(client) )
     {
         // Call handleClientClose() for subclass to handle the client close.
@@ -669,7 +666,7 @@ void IONetworkInterface::handleClose( IOService * client, IOOptionBits options )
             controllerWillClose( _driver );
             _driver->close( this );
             setInterfaceState( 0, kIONetworkInterfaceOpenedState );
-
+#if 0
             // Closed by IONetworkStack after detaching interface,
             // drop the driver retain from init().
 
@@ -678,6 +675,7 @@ void IONetworkInterface::handleClose( IOService * client, IOOptionBits options )
                 _driver->release();
                 _driver = 0;
             }
+#endif
         }
         _clientSet->removeObject(client);
     }
@@ -688,10 +686,14 @@ void IONetworkInterface::handleClose( IOService * client, IOOptionBits options )
 
 bool IONetworkInterface::handleIsOpen( const IOService * client ) const
 {
+    bool ret;
+
     if (client)
-        return _clientSet->containsObject(client);
+        ret = _clientSet->containsObject(client);
     else
-        return (_clientSet->getCount() > 0);
+        ret = (_clientSet->getCount() > 0);
+
+    return ret;
 }
 
 //------------------------------------------------------------------------------
@@ -794,24 +796,30 @@ void IONetworkInterface::pushInputPacket( mbuf_t packet, uint32_t length )
 {
     uint32_t    temp;
     int         delta;
+    ifnet_stat_increment_param  inputDeltas;
 
-    _inputDeltas.packets_in = 1;
-    _inputDeltas.bytes_in   = length;
+    inputDeltas.packets_in = 1;
+    inputDeltas.bytes_in   = length;
 
     // Report our packet count rather than rely on the driver stats.
     // ifnet_input_extended() requires the count to be accurate.
 
     temp = _driverStats.inputErrors;
     delta =  temp - _lastDriverStats.inputErrors;
-    _inputDeltas.errors_in = ABS(delta);
+    inputDeltas.errors_in = ABS(delta);
     _lastDriverStats.inputErrors = temp;
 
     temp = _driverStats.collisions;
     delta = temp - _lastDriverStats.collisions;
-    _inputDeltas.collisions = ABS(delta);
+    inputDeltas.collisions = ABS(delta);
     _lastDriverStats.collisions = temp;
 
-    ifnet_input_extended(_backingIfnet, packet, packet, &_inputDeltas);
+    inputDeltas.packets_out  = _inputDeltas.packets_out;
+    inputDeltas.bytes_out    = _inputDeltas.bytes_out;
+    inputDeltas.errors_out   = _inputDeltas.errors_out;
+    inputDeltas.collisions   = _inputDeltas.collisions;
+
+    ifnet_input_extended(_backingIfnet, packet, packet, &inputDeltas);
 }
 
 UInt32 IONetworkInterface::flushInputQueue( void )
@@ -975,19 +983,16 @@ UInt32 IONetworkInterface::inputPacket( mbuf_t          packet,
         IOMbufQueueTailAdd(_inputPushQueue, packet, length);
         count = 0;
     }
+    else if ((param != packet) && !IOMbufQueueIsEmpty(_inputPushQueue))
+    {
+        IOMbufQueueTailAdd(_inputPushQueue, packet, length);
+        count = _inputPushQueue->count;
+        pushInputQueue(_inputPushQueue);
+    }
     else
     {
-        if (!IOMbufQueueIsEmpty(_inputPushQueue))
-        {
-            IOMbufQueueTailAdd(_inputPushQueue, packet, length);
-            count = _inputPushQueue->count;
-            pushInputQueue(_inputPushQueue);
-        }
-        else
-        {
-            pushInputPacket(packet, length);
-            count = 1;
-        }
+        pushInputPacket(packet, length);
+        count = 1;
     }
 
     return count;
@@ -999,6 +1004,7 @@ UInt32 IONetworkInterface::inputPacket( mbuf_t          packet,
 bool IONetworkInterface::inputEvent(UInt32 type, void * data)
 {
     bool      success = true;
+    ifnet_t   eventIfp = getIfnet();
 
     struct {
         kern_event_msg  header;
@@ -1018,7 +1024,7 @@ bool IONetworkInterface::inputEvent(UInt32 type, void * data)
             // Send an event only if DLIL has a reference to this
             // interface.
             linkData = (const IONetworkLinkEventData *) data;
-            if (!_backingIfnet || !linkData)
+            if (!eventIfp || !linkData)
                 break;
 
             // Use link speed to report bandwidth for legacy drivers
@@ -1028,7 +1034,7 @@ bool IONetworkInterface::inputEvent(UInt32 type, void * data)
 
                 bw.max_bw = linkData->linkSpeed;
                 bw.eff_bw = linkData->linkSpeed;
-                ifnet_set_bandwidths(_backingIfnet, &bw, &bw);
+                ifnet_set_bandwidths(eventIfp, &bw, &bw);
             }
 
             if ((type == kIONetworkEventTypeLinkUp) ||
@@ -1041,11 +1047,11 @@ bool IONetworkInterface::inputEvent(UInt32 type, void * data)
                 event.header.kev_subclass  = KEV_DL_SUBCLASS;
                 event.header.event_code    = (type == kIONetworkEventTypeLinkUp) ?
                                              KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
-				event.header.event_data[0] = ifnet_family(_backingIfnet);
-                event.unit                 = ifnet_unit(_backingIfnet);
-                strncpy(&event.if_name[0], ifnet_name(_backingIfnet), IFNAMSIZ);
+				event.header.event_data[0] = ifnet_family(eventIfp);
+                event.unit                 = ifnet_unit(eventIfp);
+                strncpy(&event.if_name[0], ifnet_name(eventIfp), IFNAMSIZ);
 
-                ifnet_event(_backingIfnet, &event.header);
+                ifnet_event(eventIfp, &event.header);
 
                 retain();
                 if (thread_call_enter1(_inputEventThreadCall, (thread_call_param_t)(uintptr_t)type) == TRUE)
@@ -1245,15 +1251,14 @@ SInt32 IONetworkInterface::syncSIOCGIFMEDIA(IONetworkController * ctr,
         }
 
         // Allocate memory for the copyout buffer.
-        // IONew checks for overflow.
+        // IONewZero checks for overflow.
         //
-        typeList = IONew(UInt32, maxCount);
+        typeList = IONewZeroData(UInt32, maxCount);
         if (!typeList)
         {
             error = ENOMEM;
             break;
         }
-        bzero(typeList, maxCount * sizeof(UInt32));
 
         // Iterate through the medium dictionary and copy the type of
         // each medium entry to typeList[].
@@ -1283,7 +1288,7 @@ SInt32 IONetworkInterface::syncSIOCGIFMEDIA(IONetworkController * ctr,
             }
         }
 
-        IODelete(typeList, UInt32, maxCount);
+        IODeleteData(typeList, UInt32, maxCount);
     }
     while (0);
 
@@ -1366,6 +1371,8 @@ SInt32 IONetworkInterface::performCommand(IONetworkController * ctr,
         case SIOCSIFMTU:
         case SIOCSIFMEDIA:
         case SIOCSIFLLADDR:
+        case SIOCGIFCAP:
+        case SIOCSIFCAP:
             ret = (int) ctr->executeCommand(
                              this,            /* client */
                              (IONetworkController::Action)
@@ -1397,7 +1404,11 @@ int IONetworkInterface::performGatedCommand(void * target,
     IONetworkInterface *  self = (IONetworkInterface *)  target;
     IONetworkController * ctr  = (IONetworkController *) arg1_ctr;
     struct ifreq *        ifr  = (struct ifreq *) arg4_1;
+    UInt32                hwCtrAssists;
+    UInt32                hwCtrAssistsUpdate;
+    UInt32                hwCtrAssistsUpdateMask;
     SInt32                ret  = EOPNOTSUPP;
+    IOReturn              status;
 
     // Refuse to issue I/O to the controller if it is in a power state
     // that renders it "unusable".
@@ -1425,6 +1436,28 @@ int IONetworkInterface::performGatedCommand(void * target,
             ret = ctr->errnoFromReturn(
                   ctr->setHardwareAddress( ifr->ifr_addr.sa_data,
                                            ifr->ifr_addr.sa_len ) );
+            break;
+
+        case SIOCGIFCAP:
+            DLOG("SIOCGIFCAP: %p", self);
+            hwCtrAssists = getIfnetHardwareAssistValue(ctr);
+            ifr->ifr_reqcap = (int)(self->_hwAssists & hwCtrAssists);
+            DLOG("SIOCGIFCAP: %p hwCtrAssists = 0x%08x _hwAssists=0x%08x", self, hwCtrAssists, self->_hwAssists);
+            break;
+
+        case SIOCSIFCAP:
+            DLOG("SIOCSIFCAP: %p", self);
+            hwCtrAssists = getIfnetHardwareAssistValue(ctr);
+            hwCtrAssistsUpdate = ifr->ifr_reqcap & self->_hwAssists;
+            hwCtrAssistsUpdateMask = ifr->ifr_reqcap ^ self->_hwAssists;
+            DLOG("SIOCGIFCAP: %p hwCtrAssistsUpdate = 0x%08x hwCtrAssistsUpdateMask = 0x%08x", self, hwCtrAssistsUpdate, hwCtrAssistsUpdateMask);
+            status = ctr->setHardwareAssists( hwCtrAssistsUpdate, hwCtrAssistsUpdateMask );
+            if (status == kIOReturnSuccess) {
+                self->_hwAssists = hwCtrAssistsUpdate;
+                ret = ifnet_set_offload(self->_backingIfnet, self->_hwAssists);
+                DLOG("SIOCSIFCAP: %p hwCtrAssists = 0x%08x _hwAssists=0x%08x", self, hwCtrAssists, self->_hwAssists);
+            }
+            ret = 0;
             break;
     }
 
@@ -1467,8 +1500,6 @@ IONetworkInterface::if_ioctl( ifnet_t ifp, unsigned long cmd, void * data )
 
 int IONetworkInterface::if_output( ifnet_t ifp, mbuf_t m )
 {
-	UInt32      noraceTemp;
-	int         delta;
 	u_int32_t   outPackets, outErrors;
 
 	IONetworkInterface * self = IFNET_TO_THIS(ifp);
@@ -1488,18 +1519,9 @@ int IONetworkInterface::if_output( ifnet_t ifp, mbuf_t m )
         return EINVAL;
     }
 
-    // Increment output related statistics.	
-	// update the stats that the driver maintains	
-	noraceTemp = self->_driverStats.outputErrors;
-	delta = noraceTemp - self->_lastDriverStats.outputErrors;
-	outErrors = ABS(delta);
-	self->_lastDriverStats.outputErrors = noraceTemp;
-	
-	noraceTemp = self->_driverStats.outputPackets;
-	delta = noraceTemp - self->_lastDriverStats.outputPackets;
-	outPackets = ABS(delta);
-	self->_lastDriverStats.outputPackets = noraceTemp;
-	
+    // Increment output related statistics.
+    self->fetchDriverOutputStats(&outErrors, &outPackets);
+
 	// update the stats in the interface
 	ifnet_stat_increment_out(self->getIfnet(), outPackets, (u_int32_t)mbuf_pkthdr_len(m), outErrors);
 	
@@ -2210,8 +2232,8 @@ IOReturn IONetworkInterface::attachToDataLinkLayer( IOOptionBits options,
         goto fail;
     }
 
-	error = ifnet_set_offload(_backingIfnet,
-            getIfnetHardwareAssistValue(_driver));		
+    _hwAssists = getIfnetHardwareAssistValue(_driver);
+	error = ifnet_set_offload(_backingIfnet, _hwAssists);
     if (error)
         LOG("%s: ifnet_set_offload error %d\n", getName(), error);
 
@@ -2329,7 +2351,7 @@ void IONetworkInterface::debuggerRegistered( void )
         buffer[i] = val;
     }
 
-    _remote_NMI_pattern = (char *) IOMalloc(sizeof(char) * i + 1);
+    _remote_NMI_pattern = (char *) IOMallocData(sizeof(char) * (i + 1));
     if (!_remote_NMI_pattern) 
         return;
 
@@ -2583,6 +2605,24 @@ void IONetworkInterface::drainOutputQueue(
 
 //------------------------------------------------------------------------------
 
+void IONetworkInterface::fetchDriverOutputStats(
+    uint32_t * outErrors,
+    uint32_t * outPackets )
+{
+    uint32_t deltaErrors;
+    uint32_t deltaPackets;
+
+    // Update the stats that the driver maintains
+    deltaErrors = _driverStats.outputErrors - _lastDriverStats.outputErrors;
+    _lastDriverStats.outputErrors = _driverStats.outputErrors;
+
+    deltaPackets = _driverStats.outputPackets - _lastDriverStats.outputPackets;
+    _lastDriverStats.outputPackets = _driverStats.outputPackets;
+
+    *outErrors = ABS(deltaErrors);
+    *outPackets = ABS(deltaPackets);
+}
+
 IOReturn IONetworkInterface::dequeueOutputPackets(
     uint32_t                maxCount,
     mbuf_t *                packetHead,
@@ -2590,8 +2630,7 @@ IOReturn IONetworkInterface::dequeueOutputPackets(
     uint32_t *              packetCount,
     uint64_t *              packetBytes )
 {
-    uint32_t    txByteCount, temp, txPackets = 0, txErrors = 0;
-    int         delta;
+    uint32_t    txByteCount, txPackets = 0, txErrors = 0;
     errno_t     error;
 
     if (!maxCount || !packetHead)
@@ -2640,23 +2679,7 @@ IOReturn IONetworkInterface::dequeueOutputPackets(
             feedPacketOutputTap(n);
     }
 
-    if (_txThreadSignal != _txThreadSignalLast)
-    {
-        // Update the stats that the driver maintains
-        temp = _driverStats.outputErrors;
-        delta = temp - _lastDriverStats.outputErrors;
-        if (delta)
-        {
-            txErrors = ABS(delta);
-            _lastDriverStats.outputErrors = temp;
-        }
-
-        temp = _driverStats.outputPackets;
-        delta = temp - _lastDriverStats.outputPackets;
-        txPackets = ABS(delta);
-        _lastDriverStats.outputPackets = temp;
-        _txThreadSignalLast = _txThreadSignal;
-    }
+    fetchDriverOutputStats(&txErrors, &txPackets);
 
     // update interface output byte count
     ifnet_stat_increment_out(_backingIfnet, txPackets, txByteCount, txErrors);
@@ -2667,12 +2690,6 @@ IOReturn IONetworkInterface::dequeueOutputPackets(
 
 no_frames:
     *packetHead  = 0;
-    if (packetTail)
-        packetTail = 0;
-    if (packetCount)
-        packetCount = 0;
-    if (packetBytes)
-        packetBytes = 0;
     return kIOReturnNoFrames;
 }
 
@@ -2684,8 +2701,7 @@ IOReturn IONetworkInterface::dequeueOutputPacketsWithServiceClass(
     uint32_t *              packetCount,
     uint64_t *              packetBytes )
 {
-    uint32_t            txByteCount, temp, txPackets = 0, txErrors = 0;
-    int                 delta;
+    uint32_t            txByteCount, txPackets = 0, txErrors = 0;
     mbuf_svc_class_t    mbufSC;
     errno_t             error;
 
@@ -2752,23 +2768,7 @@ IOReturn IONetworkInterface::dequeueOutputPacketsWithServiceClass(
             feedPacketOutputTap(n);
     }
 
-    if (_txThreadSignal != _txThreadSignalLast)
-    {
-        // Update the stats that the driver maintains
-        temp = _driverStats.outputErrors;
-        delta = temp - _lastDriverStats.outputErrors;
-        if (delta)
-        {
-            txErrors = ABS(delta);
-            _lastDriverStats.outputErrors = temp;
-        }
-
-        temp = _driverStats.outputPackets;
-        delta = temp - _lastDriverStats.outputPackets;
-        txPackets = ABS(delta);
-        _lastDriverStats.outputPackets = temp;
-        _txThreadSignalLast = _txThreadSignal;
-    }
+    fetchDriverOutputStats(&txErrors, &txPackets);
 
     // update interface output byte count
     ifnet_stat_increment_out(_backingIfnet, txPackets, txByteCount, txErrors);
@@ -2779,12 +2779,6 @@ IOReturn IONetworkInterface::dequeueOutputPacketsWithServiceClass(
 
 no_frames:
     *packetHead  = 0;
-    if (packetTail)
-        packetTail = 0;
-    if (packetCount)
-        packetCount = 0;
-    if (packetBytes)
-        packetBytes = 0;
     return kIOReturnNoFrames;
 }
 
@@ -2795,8 +2789,7 @@ IOReturn IONetworkInterface::dequeueOutputPacketsWithMaxSize(
     uint32_t *          packetCount,
     uint64_t *          packetBytes )
 {
-    uint32_t    txByteCount, temp, txPackets = 0, txErrors = 0;
-    int         delta;
+    uint32_t    txByteCount, txPackets = 0, txErrors = 0;
     errno_t     error;
 
     if (!maxSize || !packetHead)
@@ -2827,23 +2820,7 @@ IOReturn IONetworkInterface::dequeueOutputPacketsWithMaxSize(
             feedPacketOutputTap(n);
     }
 
-    if (_txThreadSignal != _txThreadSignalLast)
-    {
-        // Update the stats that the driver maintains
-        temp = _driverStats.outputErrors;
-        delta = temp - _lastDriverStats.outputErrors;
-        if (delta)
-        {
-            txErrors = ABS(delta);
-            _lastDriverStats.outputErrors = temp;
-        }
-
-        temp = _driverStats.outputPackets;
-        delta = temp - _lastDriverStats.outputPackets;
-        txPackets = ABS(delta);
-        _lastDriverStats.outputPackets = temp;
-        _txThreadSignalLast = _txThreadSignal;
-    }
+    fetchDriverOutputStats(&txErrors, &txPackets);
 
     // update interface output byte count
     ifnet_stat_increment_out(_backingIfnet, txPackets, txByteCount, txErrors);
@@ -2854,12 +2831,6 @@ IOReturn IONetworkInterface::dequeueOutputPacketsWithMaxSize(
 
 no_frames:
     *packetHead = 0;
-    if (packetTail)
-        packetTail = 0;
-    if (packetCount)
-        packetCount = 0;
-    if (packetBytes)
-        packetBytes = 0;
     return kIOReturnNoFrames;
 }
 
@@ -3086,7 +3057,8 @@ void IONetworkInterface::if_input_poll(
 
     driver = me->_driver;
     assert(driver);
-    if (__builtin_expect(!driver, 0))
+    if (__builtin_expect(!driver, 0) ||
+        (me->getInterfaceState() & kIONetworkInterfaceDisabledState))
     {
         return;
     }
@@ -3132,7 +3104,8 @@ void IONetworkInterface::if_input_poll_gated(
 
     driver = me->_driver;
     assert(driver);
-    if (__builtin_expect(!driver, 0))
+    if ((__builtin_expect(!driver, 0) ||
+           (me->getInterfaceState() & kIONetworkInterfaceDisabledState)))
     {
         return;
     }
