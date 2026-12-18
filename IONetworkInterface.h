@@ -358,7 +358,7 @@ private:
     OSDictionary *          _dataDict;
     IOMbufQueue *           _inputPushQueue;
     void *                  _unused1;
-    UInt32                  _unused2;
+    UInt32                  _hwAssists;
 
     struct ExpansionData {
         int                         unit;
@@ -450,6 +450,7 @@ private:
 #endif
     void            notifyDriver( uint32_t type, void * data );
     static void     handleNetworkInputEvent(thread_call_param_t param0, thread_call_param_t param1);
+    void            fetchDriverOutputStats( uint32_t * outErrors, uint32_t * outPackets );
 
 public:
 

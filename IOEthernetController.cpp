@@ -45,6 +45,8 @@ extern "C" {
 
 #include <AssertMacros.h>
 
+#define MIN_REALTIME_POOL_SIZE  100
+#define AVB_MAX_PACKET_SIZE     2000
 
 class IOECStateNotifier : public OSObject
 {
@@ -135,15 +137,13 @@ bool IOEthernetController::init(OSDictionary * properties)
         return false;
     }
 	
-	_reserved = (ExpansionData *)IOMalloc(sizeof(ExpansionData));
+	_reserved = IOMallocType(ExpansionData);
 	if(!_reserved)
 	{
 		DLOG("IOEthernetController: failed to allocate expansion struct\n");
 		return false;
 	}
-	
-	memset(_reserved, 0, sizeof(ExpansionData));
-	
+
 	_reserved->fStateLock = IOLockAlloc();
 	if(!_reserved->fStateLock)
 	{
@@ -225,6 +225,13 @@ bool IOEthernetController::init(OSDictionary * properties)
 		return false;
 	}
 	
+    _reserved->fRealtimePoolLock = IOLockAlloc();
+    if(_reserved->fRealtimePoolLock == nullptr)
+    {
+        DLOG("IOEthernetController: failed to allocate realtime packet pool lock\n");
+        return false;
+    }
+    
     return true;
 }
 
@@ -239,13 +246,12 @@ void IOEthernetController::free()
 	{
 		if(_reserved->fTransmitQueuePacketLatency)
 		{
-			IOFree(_reserved->fTransmitQueuePacketLatency, sizeof(uint64_t) * _reserved->fNumberOfRealtimeTransmitQueues);
+            IODeleteData(_reserved->fTransmitQueuePacketLatency, uint64_t, _reserved->fNumberOfRealtimeTransmitQueues);
 		}
 		if(_reserved->fTransmitQueuePrefetchDelay)
 		{
-			IOFree(_reserved->fTransmitQueuePrefetchDelay, sizeof(uint64_t) * _reserved->fNumberOfRealtimeTransmitQueues);
+			IODeleteData(_reserved->fTransmitQueuePrefetchDelay, uint64_t, _reserved->fNumberOfRealtimeTransmitQueues);
 		}
-		
 		if(_reserved->fStateLock)
 		{
 			IOLockFree(_reserved->fStateLock);
@@ -312,7 +318,7 @@ void IOEthernetController::free()
 				
 				completeAVBPacket(thisEntry->packet);
 				
-				IOFree(thisEntry, sizeof(struct IOECTSCallbackEntry));
+				IOFreeType(thisEntry, IOECTSCallbackEntry);
 			}
 		}
 		
@@ -328,16 +334,38 @@ void IOEthernetController::free()
 				
 				completeAVBPacket(thisEntry->packet);
 				
-				IOFree(thisEntry, sizeof(struct IOECTSCallbackEntry));
+				IOFreeType(thisEntry, IOECTSCallbackEntry);
 			}
 		}
-		
+        
+        if(_reserved->fRealtimePoolList != nullptr)
+        {
+            for(size_t index = 0; index < _reserved->fRealtimePoolSize; index++)
+            {
+                if(_reserved->fRealtimePoolList[index].packet != nullptr)
+                {
+                    allocatedAVBPacketCompletion(this, _reserved->fRealtimePoolList[index].packet);
+                }
+            }
+            
+            IODelete(_reserved->fRealtimePoolList, IOEthernetAVBPacketPoolEntry, _reserved->fRealtimePoolSize);
+            _reserved->fRealtimePoolList = nullptr;
+        }
+        
+        _reserved->fRealtimePoolSize = 0;
+        
+        if(_reserved->fRealtimePoolLock != nullptr)
+        {
+            IOLockFree(_reserved->fRealtimePoolLock);
+            _reserved->fRealtimePoolLock = nullptr;
+        }
+
 		if(_reserved->fAVBPacketMapper)
 		{
 			_reserved->fAVBPacketMapper->release();
 		}
 
-		IOFree(_reserved, sizeof(ExpansionData));
+		IOFreeType(_reserved, ExpansionData);
 	}
 
     super::free();
@@ -1205,20 +1233,16 @@ void IOEthernetController::setNumberOfRealtimeTransmitQueues(uint32_t numberOfTr
 	if(_reserved)
 	{
 		if(_reserved->fTransmitQueuePacketLatency)
-		{
-			IOFree(_reserved->fTransmitQueuePacketLatency, sizeof(uint64_t) * _reserved->fNumberOfRealtimeTransmitQueues);
-			_reserved->fTransmitQueuePacketLatency = NULL;
-		}
+			IODeleteData(_reserved->fTransmitQueuePacketLatency, uint64_t, _reserved->fNumberOfRealtimeTransmitQueues);
+        
 		if(_reserved->fTransmitQueuePrefetchDelay)
-		{
-			IOFree(_reserved->fTransmitQueuePrefetchDelay, sizeof(uint64_t) * _reserved->fNumberOfRealtimeTransmitQueues);
-			_reserved->fTransmitQueuePrefetchDelay = NULL;
-		}
+			IODeleteData(_reserved->fTransmitQueuePrefetchDelay, uint64_t, _reserved->fNumberOfRealtimeTransmitQueues);
+        
 		_reserved->fNumberOfRealtimeTransmitQueues = numberOfTransmitQueues;
-        setProperty(kNumberOfRealtimeTransmitQueuesKey, numberOfTransmitQueues, 32);
+		setProperty(kNumberOfRealtimeTransmitQueuesKey, numberOfTransmitQueues, 32);
 		if(_reserved->fNumberOfRealtimeTransmitQueues)
 		{
-			_reserved->fTransmitQueuePacketLatency = (uint64_t *)IOMalloc(sizeof(uint64_t) * _reserved->fNumberOfRealtimeTransmitQueues);
+			_reserved->fTransmitQueuePacketLatency = IONewData(uint64_t, _reserved->fNumberOfRealtimeTransmitQueues);
 			
 			if(_reserved->fTransmitQueuePacketLatency)
 			{
@@ -1228,7 +1252,7 @@ void IOEthernetController::setNumberOfRealtimeTransmitQueues(uint32_t numberOfTr
 				}
 			}
 			
-			_reserved->fTransmitQueuePrefetchDelay = (uint64_t *)IOMalloc(sizeof(uint64_t) * _reserved->fNumberOfRealtimeTransmitQueues);
+			_reserved->fTransmitQueuePrefetchDelay = IONewData(uint64_t, _reserved->fNumberOfRealtimeTransmitQueues);
 			
 			if(_reserved->fTransmitQueuePrefetchDelay)
 			{
@@ -1628,7 +1652,7 @@ void IOEthernetController::receivedTimeSyncPacket(IOEthernetAVBPacket *packet)
 		//Only create the callback structure if we are going to put the packet in the queue because the thread is running.
 		if(_reserved->fTimeSyncCallbackThreadIsRunning)
 		{
-			callback = (IOECTSCallbackEntry *)IOMalloc(sizeof(IOECTSCallbackEntry));
+			callback = IOMallocType(IOECTSCallbackEntry);
 		}
 		
 		if(callback)
@@ -1674,7 +1698,7 @@ void IOEthernetController::transmittedTimeSyncPacket(IOEthernetAVBPacket *packet
 	
 	if(_reserved && packet)
 	{
-		IOECTSCallbackEntry *callback = (IOECTSCallbackEntry *)IOMalloc(sizeof(IOECTSCallbackEntry));
+		IOECTSCallbackEntry *callback = IOMallocType(IOECTSCallbackEntry);
 		
 		if(callback)
 		{
@@ -1742,7 +1766,25 @@ IOEthernetController::IOEthernetAVBPacket * IOEthernetController::allocateAVBPac
 	{
 		if(fromRealtimePool)
 		{
-			//TBD: This still needs to be written
+            IOLockLock(_reserved->fRealtimePoolLock);
+            
+            if(_reserved->fRealtimePoolHead != nullptr)
+            {
+                result = _reserved->fRealtimePoolHead->packet;
+                _reserved->fRealtimePoolHead->inUse = true;
+                _reserved->fRealtimePoolHead = _reserved->fRealtimePoolHead->next;
+                if(_reserved->fRealtimePoolHead == nullptr)
+                {
+                    _reserved->fRealtimePoolTail = nullptr;
+                }
+            }
+            
+            IOLockUnlock(_reserved->fRealtimePoolLock);
+            
+            if(result != nullptr)
+            {
+                ((IOEthernetAVBPacketPoolEntry *)result->reservedFamily)->next = nullptr;
+            }
 		}
 		else
 		{
@@ -1753,7 +1795,7 @@ IOEthernetController::IOEthernetAVBPacket * IOEthernetController::allocateAVBPac
 			IOBufferMemoryDescriptor *buffer;
 			IODMACommand *dma;
 			
-			vm_size_t maxPacketSize = 2000;
+			vm_size_t maxPacketSize = AVB_MAX_PACKET_SIZE;
 			vm_size_t allocationSize = maxPacketSize;
 			vm_offset_t alignment = 1;
 			IOOptionBits options = kIODirectionOutIn | kIOMemoryPhysicallyContiguous |
@@ -1762,11 +1804,9 @@ IOEthernetController::IOEthernetAVBPacket * IOEthernetController::allocateAVBPac
 			UInt32 segmentCount = 1;
 			UInt64 dmaOffset = 0;
 
-			result = (IOEthernetAVBPacket *)IOMalloc(sizeof(IOEthernetAVBPacket));
-			require(result, FailedAllocate);
-			
-			memset(result, 0, sizeof(IOEthernetAVBPacket));
-			
+			result = IOMallocType(IOEthernetAVBPacket);
+			__Require(result, FailedAllocate);
+
 			result->completion_context = this;
 			result->completion_callback = &allocatedAVBPacketCompletion;
 			
@@ -1786,32 +1826,32 @@ IOEthernetController::IOEthernetAVBPacket * IOEthernetController::allocateAVBPac
 			}
 			
 			buffer = IOBufferMemoryDescriptor::withOptions(options, allocationSize, alignment);
-			require(buffer, FailedAllocate);
+			__Require(buffer, FailedAllocate);
 			result->desc_buffer = buffer;
 			
 			dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 0, allocationSize, IODMACommand::kMapped, allocationSize, (uint32_t)alignment, _reserved->fAVBPacketMapper, NULL);
-			require(dma, FailedAllocate);
+			__Require(dma, FailedAllocate);
 			result->desc_dma = dma;
 			
 			status = dma->setMemoryDescriptor(buffer);
-			require(kIOReturnSuccess == status, FailedAllocate);
+			__Require(kIOReturnSuccess == status, FailedAllocate);
 
 			status = ((IOBufferMemoryDescriptor *)(result->desc_buffer))->prepare();
-			require(kIOReturnSuccess == status, FailedAllocate);
+			__Require(kIOReturnSuccess == status, FailedAllocate);
 			bufferPrepared = true;
 			
 			status = dma->prepare();
-			require(kIOReturnSuccess == status, FailedAllocate);
+			__Require(kIOReturnSuccess == status, FailedAllocate);
 			dmaPrepared = true;
 
 			status = dma->gen64IOVMSegments(&dmaOffset, &dmaSegment, &segmentCount);
-			require(kIOReturnSuccess == status, FailedAllocate);
+			__Require(kIOReturnSuccess == status, FailedAllocate);
 			
 			result->numberOfEntries = 1;
 			result->virtualRanges[0].address = (IOVirtualAddress)buffer->getBytesNoCopy();
 			result->virtualRanges[0].length = maxPacketSize;
 			result->physicalRanges[0].address = dmaSegment.fIOVMAddr;
-			result->physicalRanges[0].length = dmaSegment.fLength;
+			result->physicalRanges[0].length = maxPacketSize;
 			
 			dma->synchronize(kIODirectionInOut);
 			
@@ -1840,8 +1880,7 @@ IOEthernetController::IOEthernetAVBPacket * IOEthernetController::allocateAVBPac
 					((IOBufferMemoryDescriptor *)(result->desc_buffer))->release();
 				}
 				
-				IOFree(result, sizeof(IOEthernetAVBPacket));
-				result = NULL;
+				IOFreeType(result, IOEthernetAVBPacket);
 			}
 		}
 	}
@@ -1869,13 +1908,111 @@ void IOEthernetController::allocatedAVBPacketCompletion(void *context, IOEtherne
 			((IOBufferMemoryDescriptor *)(packet->desc_buffer))->release();
 		}
 		
-		IOFree(packet, sizeof(IOEthernetAVBPacket));
+		IOFreeType(packet, IOEthernetAVBPacket);
 	}
 }
 
-void IOEthernetController::realtimePoolAVBPacketCompletion(IOEthernetAVBPacket *packet)
+IOReturn IOEthernetController::createRealtimeAVBPacketPool(size_t poolSize)
 {
-	//TBD: this still needs to be written
+    IOReturn result = kIOReturnNoMemory;
+    
+    __Require_Action(_reserved != nullptr, Exit, result = kIOReturnInternalError);
+    __Require_Action(poolSize >= MIN_REALTIME_POOL_SIZE, Exit, result = kIOReturnBadArgument);
+    
+    __Require_Action(_reserved->fRealtimePoolList == nullptr, Exit, result = kIOReturnAborted);
+    
+    _reserved->fRealtimePoolSize = poolSize;
+    
+    _reserved->fRealtimePoolList = IONewZero(IOEthernetAVBPacketPoolEntry, poolSize);
+    __Require(_reserved->fRealtimePoolList != nullptr, Exit);
+    
+    for(size_t index = 0; index < poolSize; index++)
+    {
+        _reserved->fRealtimePoolList[index].packet = allocateAVBPacket(false);
+        __Require(_reserved->fRealtimePoolList[index].packet != nullptr, Exit);
+        
+        //The allocated packet will be using the allocated packet callback which will free the packet
+        // we need to use the realtime callback which will put it back into the pool
+        _reserved->fRealtimePoolList[index].packet->completion_callback = &realtimePoolAVBPacketCompletion;
+        _reserved->fRealtimePoolList[index].packet->reservedFamily = _reserved->fRealtimePoolList + index;
+        
+        _reserved->fRealtimePoolList[index].next = _reserved->fRealtimePoolList + (index + 1);
+    }
+    
+    _reserved->fRealtimePoolHead = _reserved->fRealtimePoolList;
+    _reserved->fRealtimePoolTail = _reserved->fRealtimePoolList + (poolSize - 1);
+    _reserved->fRealtimePoolTail->next = nullptr;
+    
+    result = kIOReturnSuccess;
+    
+Exit:
+    if(_reserved && result != kIOReturnSuccess)
+    {
+        if(_reserved->fRealtimePoolList != nullptr)
+        {
+            for(size_t index = 0; index < poolSize; index++)
+            {
+                if(_reserved->fRealtimePoolList[index].packet != nullptr)
+                {
+                    allocatedAVBPacketCompletion(this, _reserved->fRealtimePoolList[index].packet);
+                }
+            }
+            
+            IODelete(_reserved->fRealtimePoolList, IOEthernetAVBPacketPoolEntry, poolSize);
+            _reserved->fRealtimePoolList = nullptr;
+        }
+        
+        _reserved->fRealtimePoolSize = 0;
+    }
+    
+    return result;
+}
+
+void IOEthernetController::realtimePoolAVBPacketCompletion(void *context, IOEthernetAVBPacket *packet)
+{
+    IOEthernetController *controller;
+    IOEthernetAVBPacketPoolEntry *poolEntry;
+    ExpansionData *reserved;
+    
+    __Require(context != nullptr, Exit);
+    __Require(packet != nullptr, Exit);
+    
+    controller = (IOEthernetController *)context;
+    poolEntry = (IOEthernetAVBPacketPoolEntry *)packet->reservedFamily;
+    reserved = controller->_reserved;
+    
+    __Require(reserved != nullptr, Exit);
+    
+    //Reset the packet
+    packet->numberOfEntries = 1;
+    packet->virtualRanges[0].length = AVB_MAX_PACKET_SIZE;
+    packet->physicalRanges[0].length = AVB_MAX_PACKET_SIZE;
+    
+    IOLockLock(reserved->fRealtimePoolLock);
+    
+    if(poolEntry->inUse != true)
+    {
+        IOLog("IOEthernetController ERROR: Double complete of realtime AVB packet");
+        __Require_Action(poolEntry->inUse == true, Exit, IOLockUnlock(reserved->fRealtimePoolLock));
+    }
+    
+    poolEntry->inUse = false;
+    
+    if(reserved->fRealtimePoolTail == nullptr)
+    {
+        reserved->fRealtimePoolHead = poolEntry;
+        reserved->fRealtimePoolTail = poolEntry;
+    }
+    else
+    {
+        reserved->fRealtimePoolTail->next = poolEntry;
+        reserved->fRealtimePoolTail = poolEntry;
+    }
+    
+    IOLockUnlock(reserved->fRealtimePoolLock);
+    
+Exit:
+    ;
 }
 
 #pragma mark TimeSync Callback Queue
@@ -1942,7 +2079,7 @@ void IOEthernetController::timeSyncCallbackThread()
 						
 						completeAVBPacket(packet);
 						
-						IOFree(callback, sizeof(struct IOECTSCallbackEntry));
+						IOFreeType(callback, IOECTSCallbackEntry);
 					}
 				}
 				
@@ -1981,7 +2118,7 @@ void IOEthernetController::timeSyncCallbackThread()
 						
 						completeAVBPacket(packet);
 						
-						IOFree(callback, sizeof(struct IOECTSCallbackEntry));
+						IOFreeType(callback, IOECTSCallbackEntry);
 					}
 				}
 			}
